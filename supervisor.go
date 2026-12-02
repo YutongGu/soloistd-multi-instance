@@ -3,7 +3,9 @@
 package main
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os/exec"
@@ -16,6 +18,9 @@ import (
 )
 
 var updateCheckInterval = 6 * time.Hour
+var restartPollInterval = time.Minute
+
+const ctlTimeout = 10 * time.Second
 
 type instanceResult struct {
 	generation uint64
@@ -66,6 +71,7 @@ func (a app) runDaemon(ctx context.Context, args []string) error {
 	defer closeControl()
 	results := make(chan instanceResult, len(instances))
 	signals := make(map[string]chan struct{}, len(instances))
+	updateSignals := make(map[string]chan struct{}, len(instances))
 	active := make(map[string]bool, len(instances))
 	cancels := make(map[string]context.CancelFunc, len(instances))
 	removing := make(map[string]chan instanceResponse)
@@ -81,9 +87,11 @@ func (a app) runDaemon(ctx context.Context, args []string) error {
 			name = "default"
 		}
 		ch := make(chan struct{}, 1)
+		updateCh := make(chan struct{}, 1)
 		workerCtx, workerCancel := context.WithCancel(daemonCtx)
 		cancels[name] = workerCancel
 		signals[name] = ch
+		updateSignals[name] = updateCh
 		active[name] = true
 		failure := &atomic.Bool{}
 		loginFailures[name] = failure
@@ -94,7 +102,10 @@ func (a app) runDaemon(ctx context.Context, args []string) error {
 			if inst.MonitorAPIKey {
 				monitor = failure
 			}
-			code, err, updated := a.runSoloistOnce(workerCtx, p.soloistBinary(), inst.soloistArgs(p), inst.soloistLogPath(p), ch, monitor)
+			ready := func(ctx context.Context) bool {
+				return !inst.webSocketEnabled() || a.playbackIdle(ctx, p, inst)
+			}
+			code, err, updated := a.runSoloistOnce(workerCtx, p.soloistBinary(), inst.soloistArgs(p), inst.soloistLogPath(p), updateCh, ch, ready, monitor)
 			results <- instanceResult{name: name, generation: startedGeneration, code: code, err: err, updated: updated}
 		}()
 	}
@@ -113,7 +124,7 @@ func (a app) runDaemon(ctx context.Context, args []string) error {
 		}
 	}
 	broadcast := func() {
-		for name, ch := range signals {
+		for name, ch := range updateSignals {
 			if active[name] {
 				select {
 				case ch <- struct{}{}:
@@ -367,6 +378,7 @@ func (a app) runDaemon(ctx context.Context, args []string) error {
 						delete(byName, name)
 						delete(loginFailures, name)
 						delete(signals, name)
+						delete(updateSignals, name)
 						respond(nil)
 						continue
 					}
@@ -403,6 +415,7 @@ func (a app) runDaemon(ctx context.Context, args []string) error {
 					delete(byName, name)
 					delete(loginFailures, name)
 					delete(signals, name)
+					delete(updateSignals, name)
 					respond(nil)
 					continue
 				}
@@ -419,6 +432,7 @@ func (a app) runDaemon(ctx context.Context, args []string) error {
 			if reply, ok := removing[result.name]; ok {
 				delete(removing, result.name)
 				delete(signals, result.name)
+				delete(updateSignals, result.name)
 				delete(byName, result.name)
 				delete(loginFailures, result.name)
 				delete(restartReason, result.name)
@@ -586,7 +600,7 @@ func (a app) watchForUpdates(ctx context.Context) <-chan struct{} {
 	return ticks
 }
 
-func (a app) runSoloistOnce(ctx context.Context, binary string, args []string, logPath string, updates <-chan struct{}, loginFailure *atomic.Bool) (int, error, bool) {
+func (a app) runSoloistOnce(ctx context.Context, binary string, args []string, logPath string, updates, restarts <-chan struct{}, restartReady func(context.Context) bool, loginFailure *atomic.Bool) (int, error, bool) {
 	logFile, err := openInstanceLog(logPath)
 	if err != nil {
 		return 1, fmt.Errorf("open Soloist log %s: %w", logPath, err), false
@@ -604,17 +618,57 @@ func (a app) runSoloistOnce(ctx context.Context, binary string, args []string, l
 	}
 	done := make(chan error, 1)
 	go func() { done <- cmd.Wait() }()
+	var poll *time.Ticker
+	var pollCh <-chan time.Time
+	defer func() {
+		if poll != nil {
+			poll.Stop()
+		}
+	}()
 
 	for {
 		select {
 		case err := <-done:
 			return exitStatus(err), err, false
 		case <-updates:
+			if restartReady == nil || restartReady(ctx) {
+				return stopSoloist(cmd, done, nil, true)
+			}
+			if poll == nil {
+				fmt.Fprintln(a.stdout, "New Soloist build installed; waiting for playback to pause or become idle.")
+				poll = time.NewTicker(restartPollInterval)
+				pollCh = poll.C
+			}
+		case <-pollCh:
+			if restartReady == nil || restartReady(ctx) {
+				return stopSoloist(cmd, done, nil, true)
+			}
+		case <-restarts:
 			return stopSoloist(cmd, done, nil, true)
 		case <-ctx.Done():
 			return stopSoloist(cmd, done, ctx.Err(), false)
 		}
 	}
+}
+
+// playbackIdle returns false when the current playback state cannot be read.
+func (a app) playbackIdle(ctx context.Context, p paths, cfg config) bool {
+	checkCtx, cancel := context.WithTimeout(ctx, ctlTimeout)
+	defer cancel()
+	cmd := exec.CommandContext(checkCtx, p.soloistBinary(), "ctl", "now", "--json", "--data-dir", cfg.dataDir(p))
+	var output bytes.Buffer
+	cmd.Stdout = &output
+	if err := cmd.Run(); err != nil {
+		return false
+	}
+	var state struct {
+		Type   string `json:"type"`
+		Status string `json:"status"`
+	}
+	if err := json.Unmarshal(output.Bytes(), &state); err != nil || state.Type != "playback_state" {
+		return false
+	}
+	return state.Status == "paused" || state.Status == "idle"
 }
 
 func stopSoloist(cmd *exec.Cmd, done <-chan error, returnErr error, updated bool) (int, error, bool) {

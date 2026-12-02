@@ -70,8 +70,19 @@ six hours. When the archive changes,
 downloads the stable archive for the running architecture, validates it by
 executing
 .BR "soloist --version" ,
-atomically replaces its user\-owned copy of the executable, and restarts
-all configured Soloist instances gracefully. A failed check never interrupts playback.
+atomically replaces its user\-owned copy of the executable. Each running
+instance restarts after its own playback is paused or idle. The supervisor
+checks with "soloist ctl now --json" once a minute and keeps waiting if the
+playback state cannot be read. A continuously playing instance may remain on
+the old build until it expires. A failed check never interrupts playback.
+.PP
+By default, Soloist's WebSocket API listens on 127.0.0.1 with a port chosen
+by the system so the supervisor can inspect playback. Set
+.B websocket
+to
+.B off
+for an instance to disable the API; updates then restart that instance
+immediately. Explicit WebSocket ports must be distinct for each instance.
 .PP
 Spotify documents daemon exit status 10 as "build expired". That remains an
 independent fallback: the current build is downloaded and Soloist restarted

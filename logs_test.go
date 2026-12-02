@@ -22,7 +22,7 @@ func TestSoloistOutputUsesSeparatePrivateLogFiles(t *testing.T) {
 	a := app{stdout: &stdout, stderr: &stderr}
 	logs := filepath.Join(root, "logs")
 	for _, name := range []string{"kitchen", "bedroom", "kitchen"} {
-		code, err, updated := a.runSoloistOnce(context.Background(), binary, []string{name}, filepath.Join(logs, name+".log"), nil, nil)
+		code, err, updated := a.runSoloistOnce(context.Background(), binary, []string{name}, filepath.Join(logs, name+".log"), nil, nil, nil, nil)
 		if code != 0 || err != nil || updated {
 			t.Fatalf("run %s: code=%d err=%v updated=%v", name, code, err, updated)
 		}

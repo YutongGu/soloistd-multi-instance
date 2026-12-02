@@ -14,6 +14,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -143,7 +144,7 @@ func TestRunDaemonPeriodicallyUpdatesAndRestarts(t *testing.T) {
 	if err != nil {
 		t.Skip(err)
 	}
-	newBinary := []byte("#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then echo 'soloist periodic build'; exit 0; fi\necho 'new build ran'\nexit 0\n")
+	newBinary := []byte("#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then echo 'soloist periodic build'; exit 0; fi\nif [ \"$1\" = \"ctl\" ]; then echo '{\"type\":\"playback_state\",\"status\":\"paused\"}'; exit 0; fi\necho 'new build ran'\nexit 0\n")
 	downloadBody := makeArchive(t, newBinary)
 	headCount := 0
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -198,6 +199,100 @@ func TestRunDaemonPeriodicallyUpdatesAndRestarts(t *testing.T) {
 	logData, err := os.ReadFile(filepath.Join(p.managerLogs, "default.log"))
 	if err != nil || !strings.Contains(stdout.String(), "Restarting Soloist with the new build") || !strings.Contains(string(logData), "new build ran") {
 		t.Fatalf("update restart not logged: stdout=%q instance log=%q err=%v stderr=%q", stdout.String(), logData, err, stderr.String())
+	}
+}
+
+func TestUpdateRestartWaitsForEachInstance(t *testing.T) {
+	oldInterval := restartPollInterval
+	restartPollInterval = 10 * time.Millisecond
+	defer func() { restartPollInterval = oldInterval }()
+	binary := filepath.Join(t.TempDir(), "soloist")
+	if err := os.WriteFile(binary, []byte("#!/bin/sh\ntrap 'exit 0' TERM\nwhile :; do sleep 0.02; done\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	type result struct {
+		name    string
+		updated bool
+		err     error
+	}
+	results := make(chan result, 2)
+	logs := t.TempDir()
+	start := func(name string, idle *atomic.Bool, updates, restarts <-chan struct{}) {
+		go func() {
+			_, err, updated := (app{stdout: &bytes.Buffer{}}).runSoloistOnce(ctx, binary, nil, filepath.Join(logs, name+".log"), updates, restarts, func(context.Context) bool { return idle.Load() }, nil)
+			results <- result{name, updated, err}
+		}()
+	}
+	var firstIdle, secondIdle atomic.Bool
+	firstIdle.Store(true)
+	firstUpdates, secondUpdates := make(chan struct{}, 1), make(chan struct{}, 1)
+	start("first", &firstIdle, firstUpdates, nil)
+	start("second", &secondIdle, secondUpdates, nil)
+	firstUpdates <- struct{}{}
+	secondUpdates <- struct{}{}
+	select {
+	case got := <-results:
+		if got.name != "first" || !got.updated || got.err != nil {
+			t.Fatalf("first restart = %+v", got)
+		}
+	case <-ctx.Done():
+		t.Fatal("idle instance did not restart")
+	}
+	select {
+	case got := <-results:
+		t.Fatalf("playing instance restarted: %+v", got)
+	case <-time.After(100 * time.Millisecond):
+	}
+	secondIdle.Store(true)
+	select {
+	case got := <-results:
+		if got.name != "second" || !got.updated || got.err != nil {
+			t.Fatalf("second restart = %+v", got)
+		}
+	case <-ctx.Done():
+		t.Fatal("second instance did not restart after becoming idle")
+	}
+	var thirdIdle atomic.Bool
+	thirdUpdates, thirdRestarts := make(chan struct{}, 1), make(chan struct{}, 1)
+	start("third", &thirdIdle, thirdUpdates, thirdRestarts)
+	thirdUpdates <- struct{}{}
+	thirdRestarts <- struct{}{}
+	select {
+	case got := <-results:
+		if got.name != "third" || !got.updated || got.err != nil {
+			t.Fatalf("immediate restart = %+v", got)
+		}
+	case <-ctx.Done():
+		t.Fatal("explicit restart did not override deferred update")
+	}
+}
+
+func TestPlaybackIdleRequiresKnownIdleState(t *testing.T) {
+	p := testPaths(t)
+	if err := os.MkdirAll(filepath.Dir(p.soloistBinary()), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	for _, tt := range []struct {
+		name, response string
+		want           bool
+	}{
+		{"playing", `{"type":"playback_state","status":"playing"}`, false},
+		{"paused", `{"type":"playback_state","status":"paused"}`, true},
+		{"idle", `{"type":"playback_state","status":"idle"}`, true},
+		{"other event", `{"type":"error","status":"paused"}`, false},
+		{"invalid", `not json`, false},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			script := "#!/bin/sh\n[ \"$1 $2 $3 $4\" = \"ctl now --json --data-dir\" ] || exit 1\nprintf '%s\\n' '" + tt.response + "'\n"
+			if err := os.WriteFile(p.soloistBinary(), []byte(script), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			if got := (app{}).playbackIdle(context.Background(), p, config{}); got != tt.want {
+				t.Fatalf("playbackIdle = %v, want %v", got, tt.want)
+			}
+		})
 	}
 }
 
