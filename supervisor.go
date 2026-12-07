@@ -671,6 +671,9 @@ func (a app) playbackIdle(ctx context.Context, p paths, cfg config) bool {
 	return state.Status == "paused" || state.Status == "idle"
 }
 
+// stopSoloist reports a requested restart through updated, even if the process
+// exits nonzero after SIGTERM or must be killed. The supervisor should start it
+// again; the shutdown exit status is not a Soloist runtime failure.
 func stopSoloist(cmd *exec.Cmd, done <-chan error, returnErr error, updated bool) (int, error, bool) {
 	_ = cmd.Process.Signal(syscall.SIGTERM)
 	select {
