@@ -23,7 +23,7 @@ var startRestartPoll = func() (<-chan time.Time, func()) {
 	return ticker.C, ticker.Stop
 }
 
-const ctlTimeout = 10 * time.Second
+var ctlTimeout = 10 * time.Second
 
 type instanceResult struct {
 	generation uint64

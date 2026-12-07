@@ -203,13 +203,28 @@ func TestRunDaemonPeriodicallyUpdatesAndRestarts(t *testing.T) {
 }
 
 func TestUpdateRestartWaitsForEachInstance(t *testing.T) {
-	ticks := make(chan time.Time)
-	pollStarted := make(chan struct{}, 2)
-	pollStopped := make(chan struct{}, 2)
+	type pollControl struct {
+		ticks   chan time.Time
+		started chan struct{}
+		stopped chan struct{}
+	}
+	newPollControl := func() pollControl {
+		return pollControl{make(chan time.Time), make(chan struct{}), make(chan struct{})}
+	}
+	secondPoll, thirdPoll := newPollControl(), newPollControl()
+	// The third instance starts only after the second has restarted and stopped polling.
+	polls := make(chan pollControl, 2)
+	polls <- secondPoll
+	polls <- thirdPoll
 	oldStartRestartPoll := startRestartPoll
 	startRestartPoll = func() (<-chan time.Time, func()) {
-		pollStarted <- struct{}{}
-		return ticks, func() { pollStopped <- struct{}{} }
+		select {
+		case poll := <-polls:
+			close(poll.started)
+			return poll.ticks, func() { close(poll.stopped) }
+		default:
+			panic("unexpected restart poll")
+		}
 	}
 	defer func() { startRestartPoll = oldStartRestartPoll }()
 	binary := filepath.Join(t.TempDir(), "soloist")
@@ -247,7 +262,7 @@ func TestUpdateRestartWaitsForEachInstance(t *testing.T) {
 		t.Fatal("idle instance did not restart")
 	}
 	select {
-	case <-pollStarted:
+	case <-secondPoll.started:
 	case <-ctx.Done():
 		t.Fatal("playing instance did not begin polling")
 	}
@@ -258,7 +273,7 @@ func TestUpdateRestartWaitsForEachInstance(t *testing.T) {
 	}
 	secondIdle.Store(true)
 	select {
-	case ticks <- time.Now():
+	case secondPoll.ticks <- time.Now():
 	case <-ctx.Done():
 		t.Fatal("playing instance did not accept a poll tick")
 	}
@@ -271,7 +286,7 @@ func TestUpdateRestartWaitsForEachInstance(t *testing.T) {
 		t.Fatal("second instance did not restart after becoming idle")
 	}
 	select {
-	case <-pollStopped:
+	case <-secondPoll.stopped:
 	case <-ctx.Done():
 		t.Fatal("poll was not stopped after restart")
 	}
@@ -280,7 +295,7 @@ func TestUpdateRestartWaitsForEachInstance(t *testing.T) {
 	start("third", &thirdIdle, thirdUpdates, thirdRestarts)
 	thirdUpdates <- struct{}{}
 	select {
-	case <-pollStarted:
+	case <-thirdPoll.started:
 	case <-ctx.Done():
 		t.Fatal("third instance did not begin polling")
 	}
@@ -294,7 +309,7 @@ func TestUpdateRestartWaitsForEachInstance(t *testing.T) {
 		t.Fatal("explicit restart did not override deferred update")
 	}
 	select {
-	case <-pollStopped:
+	case <-thirdPoll.stopped:
 	case <-ctx.Done():
 		t.Fatal("poll was not stopped after explicit restart")
 	}
@@ -325,6 +340,36 @@ func TestPlaybackIdleRequiresKnownIdleState(t *testing.T) {
 			}
 		})
 	}
+	t.Run("nonzero exit", func(t *testing.T) {
+		script := "#!/bin/sh\nprintf '%s\\n' '{\"type\":\"playback_state\",\"status\":\"paused\"}'\nexit 2\n"
+		if err := os.WriteFile(p.soloistBinary(), []byte(script), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if (app{}).playbackIdle(context.Background(), p, config{}) {
+			t.Fatal("nonzero ctl exit was treated as idle")
+		}
+	})
+	t.Run("timeout", func(t *testing.T) {
+		oldTimeout := ctlTimeout
+		ctlTimeout = time.Second
+		defer func() { ctlTimeout = oldTimeout }()
+		marker := filepath.Join(t.TempDir(), "ctl-started")
+		script := fmt.Sprintf("#!/bin/sh\nprintf started > %q\nwhile :; do :; done\n", marker)
+		if err := os.WriteFile(p.soloistBinary(), []byte(script), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		if (app{}).playbackIdle(ctx, p, config{}) {
+			t.Fatal("stalled ctl command was treated as idle")
+		}
+		if _, err := os.Stat(marker); err != nil {
+			t.Fatalf("stalled ctl command did not start: %v", err)
+		}
+		if err := ctx.Err(); err != nil {
+			t.Fatalf("ctl did not return before the caller deadline: %v", err)
+		}
+	})
 }
 
 func TestServiceUnitQuotesExecutableAndContainsNoSecret(t *testing.T) {
