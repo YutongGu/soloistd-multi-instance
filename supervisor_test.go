@@ -203,14 +203,20 @@ func TestRunDaemonPeriodicallyUpdatesAndRestarts(t *testing.T) {
 }
 
 func TestUpdateRestartWaitsForEachInstance(t *testing.T) {
-	oldInterval := restartPollInterval
-	restartPollInterval = 10 * time.Millisecond
-	defer func() { restartPollInterval = oldInterval }()
+	ticks := make(chan time.Time)
+	pollStarted := make(chan struct{}, 2)
+	pollStopped := make(chan struct{}, 2)
+	oldStartRestartPoll := startRestartPoll
+	startRestartPoll = func() (<-chan time.Time, func()) {
+		pollStarted <- struct{}{}
+		return ticks, func() { pollStopped <- struct{}{} }
+	}
+	defer func() { startRestartPoll = oldStartRestartPoll }()
 	binary := filepath.Join(t.TempDir(), "soloist")
 	if err := os.WriteFile(binary, []byte("#!/bin/sh\ntrap 'exit 0' TERM\nwhile :; do sleep 0.02; done\n"), 0o755); err != nil {
 		t.Fatal(err)
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	type result struct {
 		name    string
@@ -241,11 +247,21 @@ func TestUpdateRestartWaitsForEachInstance(t *testing.T) {
 		t.Fatal("idle instance did not restart")
 	}
 	select {
+	case <-pollStarted:
+	case <-ctx.Done():
+		t.Fatal("playing instance did not begin polling")
+	}
+	select {
 	case got := <-results:
 		t.Fatalf("playing instance restarted: %+v", got)
-	case <-time.After(100 * time.Millisecond):
+	default:
 	}
 	secondIdle.Store(true)
+	select {
+	case ticks <- time.Now():
+	case <-ctx.Done():
+		t.Fatal("playing instance did not accept a poll tick")
+	}
 	select {
 	case got := <-results:
 		if got.name != "second" || !got.updated || got.err != nil {
@@ -254,10 +270,20 @@ func TestUpdateRestartWaitsForEachInstance(t *testing.T) {
 	case <-ctx.Done():
 		t.Fatal("second instance did not restart after becoming idle")
 	}
+	select {
+	case <-pollStopped:
+	case <-ctx.Done():
+		t.Fatal("poll was not stopped after restart")
+	}
 	var thirdIdle atomic.Bool
 	thirdUpdates, thirdRestarts := make(chan struct{}, 1), make(chan struct{}, 1)
 	start("third", &thirdIdle, thirdUpdates, thirdRestarts)
 	thirdUpdates <- struct{}{}
+	select {
+	case <-pollStarted:
+	case <-ctx.Done():
+		t.Fatal("third instance did not begin polling")
+	}
 	thirdRestarts <- struct{}{}
 	select {
 	case got := <-results:
@@ -266,6 +292,11 @@ func TestUpdateRestartWaitsForEachInstance(t *testing.T) {
 		}
 	case <-ctx.Done():
 		t.Fatal("explicit restart did not override deferred update")
+	}
+	select {
+	case <-pollStopped:
+	case <-ctx.Done():
+		t.Fatal("poll was not stopped after explicit restart")
 	}
 }
 

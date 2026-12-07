@@ -18,7 +18,10 @@ import (
 )
 
 var updateCheckInterval = 6 * time.Hour
-var restartPollInterval = time.Minute
+var startRestartPoll = func() (<-chan time.Time, func()) {
+	ticker := time.NewTicker(time.Minute)
+	return ticker.C, ticker.Stop
+}
 
 const ctlTimeout = 10 * time.Second
 
@@ -618,11 +621,11 @@ func (a app) runSoloistOnce(ctx context.Context, binary string, args []string, l
 	}
 	done := make(chan error, 1)
 	go func() { done <- cmd.Wait() }()
-	var poll *time.Ticker
 	var pollCh <-chan time.Time
+	var stopPoll func()
 	defer func() {
-		if poll != nil {
-			poll.Stop()
+		if stopPoll != nil {
+			stopPoll()
 		}
 	}()
 
@@ -634,10 +637,9 @@ func (a app) runSoloistOnce(ctx context.Context, binary string, args []string, l
 			if restartReady == nil || restartReady(ctx) {
 				return stopSoloist(cmd, done, nil, true)
 			}
-			if poll == nil {
+			if pollCh == nil {
 				fmt.Fprintln(a.stdout, "New Soloist build installed; waiting for playback to pause or become idle.")
-				poll = time.NewTicker(restartPollInterval)
-				pollCh = poll.C
+				pollCh, stopPoll = startRestartPoll()
 			}
 		case <-pollCh:
 			if restartReady == nil || restartReady(ctx) {
