@@ -181,6 +181,8 @@ Spotify documents daemon exit status `10` as “build expired.” This remains a
 
 GitHub Actions builds and tests the program, then builds, lints, installs, and smoke-tests both the `.deb` and the `.rpm` on every push and pull request. Each run uploads the static binary and both packages as downloadable artifacts. Pushing a `v*` tag attaches those packages to the matching GitHub release. `scripts/check-versions.sh` fails the build when the version in `main.go` and the versions in the packaging recipes disagree.
 
+The nightly workflow downloads the current Spotify Soloist build in a fresh container, runs its version command, and checks that it matches Spotify's latest release metadata. It runs daily at 09:17 UTC and can also be started with `workflow_dispatch`. To receive a Slack message with the success or failure result, create a [Slack incoming webhook](https://docs.slack.dev/messaging/sending-messages-using-incoming-webhooks/) for the desired channel and save its URL as the GitHub Actions repository secret `SLACK_WEBHOOK_URL`. The notification job fails with a setup message if that secret is missing.
+
 ## License
 
 `soloistd` is licensed under the [Mozilla Public License 2.0](LICENSE).

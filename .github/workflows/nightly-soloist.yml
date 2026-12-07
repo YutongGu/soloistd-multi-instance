@@ -1,0 +1,59 @@
+# SPDX-License-Identifier: 0BSD
+name: Nightly Spotify Soloist download
+
+on:
+  schedule:
+    - cron: '17 9 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  live-update:
+    name: Update Soloist from a fresh container
+    runs-on: ubuntu-latest
+    container: golang:1.24-trixie
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Download and verify latest Spotify Soloist
+        run: go test -mod=vendor -tags=live -run '^TestLiveSpotifyUpdate$' -count=1 -timeout=8m -v .
+
+  notify:
+    name: Report result to Slack
+    needs: live-update
+    if: ${{ always() }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    steps:
+      - name: Send nightly test result
+        env:
+          SLACK_WEBHOOK_URL: ${{ secrets.SLACK_WEBHOOK_URL }}
+          TEST_RESULT: ${{ needs.live-update.result }}
+        run: |
+          python3 - <<'PY'
+          import json
+          import os
+          import urllib.request
+
+          webhook = os.environ.get("SLACK_WEBHOOK_URL")
+          if not webhook:
+              raise SystemExit("Set the SLACK_WEBHOOK_URL repository secret to enable nightly Slack notifications")
+
+          result = os.environ["TEST_RESULT"]
+          icon = {"success": ":white_check_mark:", "failure": ":x:"}.get(result, ":warning:")
+          run_url = f"{os.environ['GITHUB_SERVER_URL']}/{os.environ['GITHUB_REPOSITORY']}/actions/runs/{os.environ['GITHUB_RUN_ID']}"
+          message = f"{icon} Nightly Spotify Soloist download {result}. <{run_url}|View GitHub Actions run>"
+          request = urllib.request.Request(
+              webhook,
+              data=json.dumps({"text": message}).encode("utf-8"),
+              headers={"Content-Type": "application/json"},
+              method="POST",
+          )
+          with urllib.request.urlopen(request, timeout=15) as response:
+              if response.read() != b"ok":
+                  raise SystemExit("Slack did not acknowledge the notification")
+          print(f"Sent {result} notification to Slack")
+          PY
