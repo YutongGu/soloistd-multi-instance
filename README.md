@@ -162,11 +162,11 @@ Additional options can be set directly in `config.json`: `data_dir`, `cache_dir`
 }
 ```
 
-Named instances require unique IDs. Their default data and cache paths are separate from each other and from the original unnamed instance. If you override `data_dir` or `cache_dir`, the paths must not overlap another instance's paths. If you configure `websocket`, use a different listen address for each instance.
+Named instances require unique IDs. Their default data and cache paths are separate from each other and from the original unnamed instance. If you override `data_dir` or `cache_dir`, the paths must not overlap another instance's paths. Soloist's WebSocket API listens on `127.0.0.1` with a system-selected port by default so the supervisor can check playback before restarting. If you configure `websocket` with an explicit port, use a different address for each instance. Set `"websocket": "off"` for an instance to disable its WebSocket API; updates then restart that instance immediately.
 
 ## Automatic updates
 
-`soloistd` compares the official archive's CDN metadata at daemon startup and every six hours. When the archive changes, it downloads the stable archive matching the current Linux architecture from `soloist-builds.spotifycdn.com`, extracts and executes `soloist --version` as validation, atomically replaces its user-owned managed executable, and gracefully restarts all running Soloist instances. Failed proactive checks do not interrupt playback.
+`soloistd` compares the official archive's CDN metadata at daemon startup and every six hours. When the archive changes, it downloads the stable archive matching the current Linux architecture from `soloist-builds.spotifycdn.com`, extracts and executes `soloist --version` as validation, and atomically replaces its user-owned managed executable. Each running instance continues on its existing build until its own playback is paused or idle, checked with `soloist ctl now --json` once a minute, and then restarts. If playback state cannot be read, that instance keeps running and the supervisor checks again. A device that plays continuously can stay on the old build until it expires. Failed proactive checks do not interrupt playback.
 
 Spotify documents daemon exit status `10` as “build expired.” This remains an independent fallback: `soloistd` unconditionally downloads the current build and restarts whenever Soloist reports status `10`, even if the proactive metadata check failed. It supports `x86_64`, AArch64, and ARMv7.
 

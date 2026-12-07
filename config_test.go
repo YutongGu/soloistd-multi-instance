@@ -99,6 +99,21 @@ func TestSoloistArgs(t *testing.T) {
 	}
 }
 
+func TestSoloistArgsWebSocketDefaultAndOff(t *testing.T) {
+	p := paths{soloistData: "/data/soloist", soloistCache: "/cache/soloist"}
+	cfg := config{DeviceName: "Bedroom", APIKey: "secret"}
+	args := cfg.soloistArgs(p)
+	if got := args[len(args)-2:]; !reflect.DeepEqual(got, []string{"--ws", defaultWebSocket}) {
+		t.Fatalf("default WebSocket arguments = %q", got)
+	}
+	cfg.WebSocket = "off"
+	for _, arg := range cfg.soloistArgs(p) {
+		if arg == "--ws" {
+			t.Fatal("websocket off still enables the API")
+		}
+	}
+}
+
 func TestValidateConfigRejectsInvalidAudioValues(t *testing.T) {
 	tooSmall := 99
 	if err := validateConfig(config{DeviceName: "x", APIKey: "y", CacheSizeMB: &tooSmall}); err == nil {

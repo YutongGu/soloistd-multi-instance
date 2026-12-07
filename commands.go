@@ -310,12 +310,8 @@ func (a app) ctl(ctx context.Context, args []string) error {
 	if err := a.ensureBinary(ctx, p); err != nil {
 		return err
 	}
-	dataDir := cfg.DataDir
-	if dataDir == "" {
-		dataDir = p.soloistData
-	}
 	ctlArgs := append([]string{"ctl"}, args...)
-	ctlArgs = append(ctlArgs, "--data-dir", dataDir)
+	ctlArgs = append(ctlArgs, "--data-dir", cfg.dataDir(p))
 	cmd := exec.CommandContext(ctx, p.soloistBinary(), ctlArgs...)
 	cmd.Stdin, cmd.Stdout, cmd.Stderr = a.stdin, a.stdout, a.stderr
 	if err := cmd.Run(); err != nil {

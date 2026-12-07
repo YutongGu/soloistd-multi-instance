@@ -26,6 +26,19 @@ type config struct {
 	WebSocket      string   `json:"websocket,omitempty"`
 }
 
+const defaultWebSocket = "127.0.0.1:0"
+
+func (cfg config) dataDir(p paths) string {
+	if cfg.DataDir != "" {
+		return cfg.DataDir
+	}
+	return p.soloistData
+}
+
+func (cfg config) webSocketEnabled() bool {
+	return cfg.WebSocket != "off"
+}
+
 func loadConfig(p paths) (config, error) {
 	data, err := os.ReadFile(p.configFile)
 	if err != nil {
@@ -196,10 +209,6 @@ func saveConfig(p paths, cfg config) error {
 }
 
 func (cfg config) soloistArgs(p paths) []string {
-	dataDir := cfg.DataDir
-	if dataDir == "" {
-		dataDir = p.soloistData
-	}
 	cacheDir := cfg.CacheDir
 	if cacheDir == "" {
 		cacheDir = p.soloistCache
@@ -207,7 +216,7 @@ func (cfg config) soloistArgs(p paths) []string {
 	args := []string{
 		"--device-name", cfg.DeviceName,
 		"--api-key", cfg.APIKey,
-		"--data-dir", dataDir,
+		"--data-dir", cfg.dataDir(p),
 		"--cache-dir", cacheDir,
 	}
 	if cfg.CacheSizeMB != nil {
@@ -219,8 +228,12 @@ func (cfg config) soloistArgs(p paths) []string {
 	if cfg.InitialVolume != nil {
 		args = append(args, "--initial-volume", fmt.Sprint(*cfg.InitialVolume))
 	}
-	if cfg.WebSocket != "" {
-		args = append(args, "--ws", cfg.WebSocket)
+	if cfg.webSocketEnabled() {
+		address := cfg.WebSocket
+		if address == "" {
+			address = defaultWebSocket
+		}
+		args = append(args, "--ws", address)
 	}
 	return args
 }

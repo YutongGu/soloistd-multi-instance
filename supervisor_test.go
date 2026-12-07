@@ -14,6 +14,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -143,7 +144,7 @@ func TestRunDaemonPeriodicallyUpdatesAndRestarts(t *testing.T) {
 	if err != nil {
 		t.Skip(err)
 	}
-	newBinary := []byte("#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then echo 'soloist periodic build'; exit 0; fi\necho 'new build ran'\nexit 0\n")
+	newBinary := []byte("#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then echo 'soloist periodic build'; exit 0; fi\nif [ \"$1\" = \"ctl\" ]; then echo '{\"type\":\"playback_state\",\"status\":\"paused\"}'; exit 0; fi\necho 'new build ran'\nexit 0\n")
 	downloadBody := makeArchive(t, newBinary)
 	headCount := 0
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -199,6 +200,176 @@ func TestRunDaemonPeriodicallyUpdatesAndRestarts(t *testing.T) {
 	if err != nil || !strings.Contains(stdout.String(), "Restarting Soloist with the new build") || !strings.Contains(string(logData), "new build ran") {
 		t.Fatalf("update restart not logged: stdout=%q instance log=%q err=%v stderr=%q", stdout.String(), logData, err, stderr.String())
 	}
+}
+
+func TestUpdateRestartWaitsForEachInstance(t *testing.T) {
+	type pollControl struct {
+		ticks   chan time.Time
+		started chan struct{}
+		stopped chan struct{}
+	}
+	newPollControl := func() pollControl {
+		return pollControl{make(chan time.Time), make(chan struct{}), make(chan struct{})}
+	}
+	secondPoll, thirdPoll := newPollControl(), newPollControl()
+	// The third instance starts only after the second has restarted and stopped polling.
+	polls := make(chan pollControl, 2)
+	polls <- secondPoll
+	polls <- thirdPoll
+	oldStartRestartPoll := startRestartPoll
+	startRestartPoll = func() (<-chan time.Time, func()) {
+		select {
+		case poll := <-polls:
+			close(poll.started)
+			return poll.ticks, func() { close(poll.stopped) }
+		default:
+			panic("unexpected restart poll")
+		}
+	}
+	defer func() { startRestartPoll = oldStartRestartPoll }()
+	binary := filepath.Join(t.TempDir(), "soloist")
+	if err := os.WriteFile(binary, []byte("#!/bin/sh\ntrap 'exit 0' TERM\nwhile :; do sleep 0.02; done\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	type result struct {
+		name    string
+		updated bool
+		err     error
+	}
+	results := make(chan result, 2)
+	logs := t.TempDir()
+	start := func(name string, idle *atomic.Bool, updates, restarts <-chan struct{}) {
+		go func() {
+			_, err, updated := (app{stdout: &bytes.Buffer{}}).runSoloistOnce(ctx, binary, nil, filepath.Join(logs, name+".log"), updates, restarts, func(context.Context) bool { return idle.Load() }, nil)
+			results <- result{name, updated, err}
+		}()
+	}
+	var firstIdle, secondIdle atomic.Bool
+	firstIdle.Store(true)
+	firstUpdates, secondUpdates := make(chan struct{}, 1), make(chan struct{}, 1)
+	start("first", &firstIdle, firstUpdates, nil)
+	start("second", &secondIdle, secondUpdates, nil)
+	firstUpdates <- struct{}{}
+	secondUpdates <- struct{}{}
+	select {
+	case got := <-results:
+		if got.name != "first" || !got.updated || got.err != nil {
+			t.Fatalf("first restart = %+v", got)
+		}
+	case <-ctx.Done():
+		t.Fatal("idle instance did not restart")
+	}
+	select {
+	case <-secondPoll.started:
+	case <-ctx.Done():
+		t.Fatal("playing instance did not begin polling")
+	}
+	select {
+	case got := <-results:
+		t.Fatalf("playing instance restarted: %+v", got)
+	default:
+	}
+	secondIdle.Store(true)
+	select {
+	case secondPoll.ticks <- time.Now():
+	case <-ctx.Done():
+		t.Fatal("playing instance did not accept a poll tick")
+	}
+	select {
+	case got := <-results:
+		if got.name != "second" || !got.updated || got.err != nil {
+			t.Fatalf("second restart = %+v", got)
+		}
+	case <-ctx.Done():
+		t.Fatal("second instance did not restart after becoming idle")
+	}
+	select {
+	case <-secondPoll.stopped:
+	case <-ctx.Done():
+		t.Fatal("poll was not stopped after restart")
+	}
+	var thirdIdle atomic.Bool
+	thirdUpdates, thirdRestarts := make(chan struct{}, 1), make(chan struct{}, 1)
+	start("third", &thirdIdle, thirdUpdates, thirdRestarts)
+	thirdUpdates <- struct{}{}
+	select {
+	case <-thirdPoll.started:
+	case <-ctx.Done():
+		t.Fatal("third instance did not begin polling")
+	}
+	thirdRestarts <- struct{}{}
+	select {
+	case got := <-results:
+		if got.name != "third" || !got.updated || got.err != nil {
+			t.Fatalf("immediate restart = %+v", got)
+		}
+	case <-ctx.Done():
+		t.Fatal("explicit restart did not override deferred update")
+	}
+	select {
+	case <-thirdPoll.stopped:
+	case <-ctx.Done():
+		t.Fatal("poll was not stopped after explicit restart")
+	}
+}
+
+func TestPlaybackIdleRequiresKnownIdleState(t *testing.T) {
+	p := testPaths(t)
+	if err := os.MkdirAll(filepath.Dir(p.soloistBinary()), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	for _, tt := range []struct {
+		name, response string
+		want           bool
+	}{
+		{"playing", `{"type":"playback_state","status":"playing"}`, false},
+		{"paused", `{"type":"playback_state","status":"paused"}`, true},
+		{"idle", `{"type":"playback_state","status":"idle"}`, true},
+		{"other event", `{"type":"error","status":"paused"}`, false},
+		{"invalid", `not json`, false},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			script := "#!/bin/sh\n[ \"$1 $2 $3 $4\" = \"ctl now --json --data-dir\" ] || exit 1\nprintf '%s\\n' '" + tt.response + "'\n"
+			if err := os.WriteFile(p.soloistBinary(), []byte(script), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			if got := (app{}).playbackIdle(context.Background(), p, config{}); got != tt.want {
+				t.Fatalf("playbackIdle = %v, want %v", got, tt.want)
+			}
+		})
+	}
+	t.Run("nonzero exit", func(t *testing.T) {
+		script := "#!/bin/sh\nprintf '%s\\n' '{\"type\":\"playback_state\",\"status\":\"paused\"}'\nexit 2\n"
+		if err := os.WriteFile(p.soloistBinary(), []byte(script), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if (app{}).playbackIdle(context.Background(), p, config{}) {
+			t.Fatal("nonzero ctl exit was treated as idle")
+		}
+	})
+	t.Run("timeout", func(t *testing.T) {
+		oldTimeout := ctlTimeout
+		ctlTimeout = time.Second
+		defer func() { ctlTimeout = oldTimeout }()
+		marker := filepath.Join(t.TempDir(), "ctl-started")
+		script := fmt.Sprintf("#!/bin/sh\nprintf started > %q\nexec sleep 10\n", marker)
+		if err := os.WriteFile(p.soloistBinary(), []byte(script), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		if (app{}).playbackIdle(ctx, p, config{}) {
+			t.Fatal("stalled ctl command was treated as idle")
+		}
+		if _, err := os.Stat(marker); err != nil {
+			t.Fatalf("stalled ctl command did not start: %v", err)
+		}
+		if err := ctx.Err(); err != nil {
+			t.Fatalf("ctl did not return before the caller deadline: %v", err)
+		}
+	})
 }
 
 func TestServiceUnitQuotesExecutableAndContainsNoSecret(t *testing.T) {
