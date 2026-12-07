@@ -354,7 +354,7 @@ func TestPlaybackIdleRequiresKnownIdleState(t *testing.T) {
 		ctlTimeout = time.Second
 		defer func() { ctlTimeout = oldTimeout }()
 		marker := filepath.Join(t.TempDir(), "ctl-started")
-		script := fmt.Sprintf("#!/bin/sh\nprintf started > %q\nwhile :; do :; done\n", marker)
+		script := fmt.Sprintf("#!/bin/sh\nprintf started > %q\nexec sleep 10\n", marker)
 		if err := os.WriteFile(p.soloistBinary(), []byte(script), 0o755); err != nil {
 			t.Fatal(err)
 		}
